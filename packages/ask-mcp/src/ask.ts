@@ -2,6 +2,7 @@ import * as z from "zod";
 
 import { BrokerUnavailable, type Question, Rejected } from "./broker.ts";
 import { inHerdrPane } from "./paths.ts";
+import type { Withdrawer } from "./withdraw.ts";
 
 const text = z.string().refine((s) => s.trim() !== "", "must not be empty");
 
@@ -32,6 +33,7 @@ export type AskDeps = {
   paneId: string | undefined;
   now: () => number;
   newId: () => string;
+  withdrawer: Withdrawer | undefined;
 };
 
 export const description = [

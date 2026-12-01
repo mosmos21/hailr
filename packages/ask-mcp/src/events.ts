@@ -6,7 +6,7 @@ export const clientEvent = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("withdrawn"),
     id: z.string(),
-    reason: z.enum(["deleted", "answered_in_pane", "pane_closed"]),
+    reason: z.enum(["deleted", "answered_in_pane", "pane_closed", "retracted"]),
   }),
 ]);
 

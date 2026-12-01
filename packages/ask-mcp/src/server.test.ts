@@ -51,6 +51,40 @@ test("returns why ask_human could not ask as an error", async () => {
   });
 });
 
+test("withdraws a question through withdraw_question", async () => {
+  const deps = askDeps();
+  const client = await connectClient(deps.value);
+  const result = await client.callTool({ name: "withdraw_question", arguments: { question_id: "q1" } });
+  expect(result.isError).toBeFalsy();
+  expect(JSON.stringify(result.content)).toContain("Withdrew");
+  expect(deps.withdrawn).toEqual(["q1"]);
+});
+
+test("tells Claude when withdraw_question could not reach hailr", async () => {
+  const deps = askDeps({ withdraw: async () => "unconfirmed" });
+  const client = await connectClient(deps.value);
+  const result = await client.callTool({ name: "withdraw_question", arguments: { question_id: "q1" } });
+  expect(result.isError).toBeFalsy();
+  expect(JSON.stringify(result.content)).toContain("may still be listed");
+});
+
+test("returns why withdraw_question could not withdraw as an error", async () => {
+  const failing = askDeps({
+    withdraw: async () => {
+      throw new Error("no unanswered question");
+    },
+  });
+  const client = await connectClient(failing.value);
+  expect(await client.callTool({ name: "withdraw_question", arguments: { question_id: "q1" } })).toMatchObject({
+    isError: true,
+    content: [{ type: "text", text: "no unanswered question" }],
+  });
+  const noSocket = await connectClient({ ...askDeps().value, withdrawer: undefined });
+  const result = await noSocket.callTool({ name: "withdraw_question", arguments: { question_id: "q1" } });
+  expect(result.isError).toBe(true);
+  expect(JSON.stringify(result.content)).toContain("socket");
+});
+
 test("refuses input that breaks the rules before asking", async () => {
   const deps = askDeps();
   const client = await connectClient(deps.value);

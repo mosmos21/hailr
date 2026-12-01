@@ -8,6 +8,7 @@ import { onTestFinished } from "vitest";
 
 import type { AskDeps } from "./ask.ts";
 import type { Question } from "./broker.ts";
+import type { WithdrawOutcome } from "./withdraw.ts";
 
 export const tempDir = () => {
   const dir = mkdtempSync(path.join(tmpdir(), "hailr-"));
@@ -22,17 +23,21 @@ export type FakeBrokerOptions = {
   reply?: () => Reply | Promise<Reply>;
   headerDelayMs?: number;
   eventsStatus?: number;
+  /** DELETE /clients/{client}/questions/{id} への応答。silent は応えない */
+  retractReply?: Reply;
 };
 
 export const fakeBroker = async ({
   reply = () => [201, ""],
   headerDelayMs = 0,
   eventsStatus = 200,
+  retractReply = [204, ""],
 }: FakeBrokerOptions = {}) => {
   const sse = new Map<string, http.ServerResponse>();
   const socket = path.join(tempDir(), "broker.sock");
   const streams = new Map<string, number>();
   const received: Question[] = [];
+  const retracted: { client: string; id: string }[] = [];
   const server = http.createServer((request, response) => {
     const events = request.url?.match(/^\/clients\/([^/]+)\/events$/);
     if (request.method === "GET" && events?.[1]) {
@@ -51,6 +56,17 @@ export const fakeBroker = async ({
         clearTimeout(headers);
         streams.set(client, (streams.get(client) ?? 1) - 1);
       });
+      return;
+    }
+    const retract = request.url?.match(/^\/clients\/([^/]+)\/questions\/([^/]+)$/);
+    if (request.method === "DELETE" && retract?.[1] && retract[2]) {
+      retracted.push({ client: retract[1], id: retract[2] });
+      if (retractReply === "cut") {
+        response.writeHead(200, { "content-length": "100" });
+        response.write("partial", () => response.socket?.destroy());
+      } else if (retractReply !== "silent") {
+        response.writeHead(retractReply[0]).end(retractReply[1]);
+      }
       return;
     }
     let body = "";
@@ -79,7 +95,7 @@ export const fakeBroker = async ({
     server.closeAllConnections();
     server.close();
   });
-  return { socket, received, server, streams, sse };
+  return { socket, received, retracted, server, streams, sse };
 };
 
 export const fixture = (name: string): unknown => {
@@ -108,11 +124,14 @@ export const permission = ({ id, requestId }: { id: string; requestId: string })
 export const askDeps = ({
   expected = question({ id: "q1" }),
   ask = async () => {},
+  withdraw = async () => "withdrawn",
 }: {
   expected?: Pick<Question, "id" | "clientId" | "paneId" | "askedAt">;
   ask?: (q: Question) => Promise<void>;
+  withdraw?: (id: string) => Promise<WithdrawOutcome>;
 } = {}) => {
   const asked: Question[] = [];
+  const withdrawn: string[] = [];
   const value: AskDeps = {
     asker: {
       clientId: expected.clientId,
@@ -124,6 +143,12 @@ export const askDeps = ({
     paneId: expected.paneId,
     now: () => expected.askedAt,
     newId: () => expected.id,
+    withdrawer: {
+      withdraw: async (id) => {
+        withdrawn.push(id);
+        return withdraw(id);
+      },
+    },
   };
-  return { value, asked };
+  return { value, asked, withdrawn };
 };

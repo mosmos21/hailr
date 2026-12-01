@@ -190,6 +190,36 @@ export const register = async (broker: Broker, question: Question): Promise<void
   throw new Error(`hailr answered ${status}: ${text}`);
 };
 
+/** 持ち主の質問を取り消す。回答・削除・pane を閉じた直後の質問も 404 になり、どれも broker から消えているため成功とする */
+export const withdraw = async (broker: Broker, id: string): Promise<void> => {
+  const status = await new Promise<number>((resolve, reject) => {
+    const request = http.request(
+      {
+        socketPath: broker.socketPath,
+        path: `/clients/${broker.clientId}/questions/${id}`,
+        method: "DELETE",
+        timeout: broker.timeoutMs,
+      },
+      (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode ?? 0));
+        response.on("close", () => {
+          if (!response.complete) {
+            reject(new BrokerUnavailable("the reply was cut off"));
+          }
+        });
+      },
+    );
+    request.on("timeout", () => request.destroy(new Error("timed out")));
+    request.on("error", (e) => reject(new BrokerUnavailable(e.message)));
+    request.end();
+  });
+  if (status === 204 || status === 404) {
+    return;
+  }
+  throw new Error(`hailr answered ${status}`);
+};
+
 /** 開きかけの接続も切り、以後はつながない */
 export const closeBroker = (broker: Broker): void => {
   broker.closed = true;

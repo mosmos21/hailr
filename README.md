@@ -2,6 +2,7 @@
 
 A TUI that collects questions and permission prompts from Claude Code sessions running in herdr panes, so you can answer them all in one place.
 Claude asks a question with the `ask_human` tool and ends its turn. Your answer in the TUI reaches Claude through a channel.
+If the question is no longer needed, Claude can take it back with the `withdraw_question` tool and it disappears from the TUI.
 
 ![hailr showing a Claude Code pane and its questions](docs/screenshot.png)
 

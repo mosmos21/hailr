@@ -11,6 +11,7 @@ import {
   connect,
   createBroker,
   register,
+  withdraw,
 } from "./broker.ts";
 import { type FakeBrokerOptions, type Reply, fakeBroker, question, tempDir } from "./testing.ts";
 
@@ -70,6 +71,36 @@ test.each<[Reply, (new (...args: never[]) => Error) | undefined, string]>([
   expect(error).toBeInstanceOf(kind);
   expect(Object.getPrototypeOf(error)).toBe(kind.prototype);
   expect((error as Error).message).toContain(message);
+});
+
+test.each<[Reply, (new (...args: never[]) => Error) | undefined, string]>([
+  [[204, ""], undefined, ""],
+  [[404, ""], undefined, ""],
+  [[500, "boom"], Error, "hailr answered 500"],
+  ["cut", BrokerUnavailable, "cut off"],
+])("reads the reply %j to a withdrawal", async (retractReply, kind, message) => {
+  const fake = await fakeBroker({ retractReply });
+  const client = randomUUID();
+  const broker = createBroker(fake.socket, client);
+  onTestFinished(() => closeBroker(broker));
+  const withdrawn = withdraw(broker, "q1");
+  if (!kind) {
+    await expect(withdrawn).resolves.toBeUndefined();
+  } else {
+    const error = await withdrawn.catch((e: unknown) => e);
+    expect(Object.getPrototypeOf(error)).toBe(kind.prototype);
+    expect((error as Error).message).toContain(message);
+  }
+  expect(fake.retracted).toEqual([{ client, id: "q1" }]);
+});
+
+test("gives up withdrawing when the broker is missing or silent", async () => {
+  const missing = createBroker(path.join(tempDir(), "missing.sock"), randomUUID());
+  await expect(withdraw(missing, "q1")).rejects.toBeInstanceOf(BrokerUnavailable);
+
+  const fake = await fakeBroker({ retractReply: "silent" });
+  const silent = createBroker(fake.socket, randomUUID(), { timeoutMs: 100 });
+  await expect(withdraw(silent, "q1")).rejects.toBeInstanceOf(BrokerUnavailable);
 });
 
 test("drops a connection the broker no longer knows", async () => {
