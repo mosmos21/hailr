@@ -67,6 +67,10 @@ fn withdrawn_events() {
             include_str!("../../../fixtures/protocol/event-withdrawn-pane-closed.json"),
             WithdrawReason::PaneClosed,
         ),
+        (
+            include_str!("../../../fixtures/protocol/event-withdrawn-retracted.json"),
+            WithdrawReason::Retracted,
+        ),
     ];
     for (json, expected) in cases {
         let e: ClientEvent = round_trip(json);

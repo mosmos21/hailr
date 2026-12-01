@@ -57,6 +57,12 @@ pub enum RegisterError {
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RetractError {
+    #[error("no such question")]
+    NotFound,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AnswerError {
     #[error("no such question")]
     NotFound,
@@ -217,6 +223,22 @@ impl Broker {
         if withdrawn {
             self.changed();
         }
+    }
+
+    /// 他の client の質問や、Claude Code に取り下げの口が無い権限確認を消させないため、無いものとして扱う
+    pub fn retract(&self, client: ClientId, id: &QuestionId) -> Result<(), RetractError> {
+        let mut state = self.lock();
+        let retractable = state
+            .questions
+            .get(id)
+            .is_some_and(|q| q.client_id == client && matches!(q.body, QuestionBody::Ask { .. }));
+        if !retractable {
+            return Err(RetractError::NotFound);
+        }
+        withdraw(&mut state, id, WithdrawReason::Retracted);
+        drop(state);
+        self.changed();
+        Ok(())
     }
 
     /// 全 client の送り手を手放す。SSE のストリームが終わり、ask-mcp の接続が閉じる
