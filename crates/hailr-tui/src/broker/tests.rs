@@ -153,6 +153,67 @@ fn withdraw_tells_the_owner() {
 }
 
 #[test]
+fn retract_withdraws_only_the_owners_question() {
+    let broker = Broker::new();
+    let (a, b) = (client(), client());
+    let (mut rx, _ga) = broker.connect(a);
+    let (mut rb, _gb) = broker.connect(b);
+    let q = ask(a, 1, &[]);
+    let kept = ask(a, 2, &[]);
+    broker.register(q.clone()).unwrap();
+    broker.register(kept.clone()).unwrap();
+
+    assert_eq!(broker.retract(b, &q.id), Err(RetractError::NotFound));
+    assert_eq!(broker.snapshot().len(), 2);
+    assert!(rx.try_recv().is_err());
+    assert!(rb.try_recv().is_err());
+
+    assert_eq!(broker.retract(a, &q.id), Ok(()));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        ClientEvent::Withdrawn {
+            id: q.id,
+            reason: WithdrawReason::Retracted
+        }
+    );
+    assert_eq!(broker.snapshot(), vec![kept]);
+    assert_eq!(broker.retract(a, &q.id), Err(RetractError::NotFound));
+    assert!(rb.try_recv().is_err());
+}
+
+#[test]
+fn retract_leaves_permission_requests() {
+    let broker = Broker::new();
+    let c = client();
+    let (mut rx, _guard) = broker.connect(c);
+    let q = permission(c, 1);
+    broker.register(q.clone()).unwrap();
+    assert_eq!(broker.retract(c, &q.id), Err(RetractError::NotFound));
+    assert_eq!(broker.snapshot(), vec![q]);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn retract_and_answer_exclude_each_other() {
+    let broker = Broker::new();
+    let c = client();
+    let (_rx, _guard) = broker.connect(c);
+    let answered = ask(c, 1, &["Yes"]);
+    let retracted = ask(c, 2, &["Yes"]);
+    broker.register(answered.clone()).unwrap();
+    broker.register(retracted.clone()).unwrap();
+
+    broker.answer(&answered.id, "Yes".into()).unwrap();
+    assert_eq!(broker.retract(c, &answered.id), Err(RetractError::NotFound));
+
+    broker.retract(c, &retracted.id).unwrap();
+    assert_eq!(
+        broker.answer(&retracted.id, "Yes".into()),
+        Err(AnswerError::NotFound)
+    );
+}
+
+#[test]
 fn disconnect_drops_that_clients_questions_only() {
     let broker = Broker::new();
     let (a, b) = (client(), client());

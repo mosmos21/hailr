@@ -96,4 +96,5 @@ pub enum WithdrawReason {
     Deleted,
     AnsweredInPane,
     PaneClosed,
+    Retracted,
 }

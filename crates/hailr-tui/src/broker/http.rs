@@ -5,14 +5,14 @@ use std::time::Duration;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use hailr_core::protocol::{ClientId, Question};
+use hailr_core::protocol::{ClientId, Question, QuestionId};
 use tokio_stream::Stream;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-use super::{Broker, RegisterError, Registered};
+use super::{Broker, RegisterError, Registered, RetractError};
 
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
@@ -20,6 +20,7 @@ pub fn router(broker: Arc<Broker>) -> Router {
     Router::new()
         .route("/questions", post(register))
         .route("/clients/{client_id}/events", get(events))
+        .route("/clients/{client_id}/questions/{id}", delete(retract))
         .with_state(broker)
 }
 
@@ -34,6 +35,16 @@ async fn register(
             (StatusCode::CONFLICT, e.to_string())
         }
         Err(e @ RegisterError::Invalid(_)) => (StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn retract(
+    State(broker): State<Arc<Broker>>,
+    Path((client, id)): Path<(ClientId, QuestionId)>,
+) -> StatusCode {
+    match broker.retract(client, &id) {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(RetractError::NotFound) => StatusCode::NOT_FOUND,
     }
 }
 
@@ -56,7 +67,7 @@ async fn events(
 mod tests {
     use axum::body::Body;
     use axum::http::{Request, Response};
-    use hailr_core::protocol::{ClientEvent, PaneId};
+    use hailr_core::protocol::{ClientEvent, PaneId, WithdrawReason};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -142,6 +153,56 @@ mod tests {
                 answer: "Yes".into()
             }
         );
+    }
+
+    async fn delete(broker: &Arc<Broker>, client: ClientId, id: QuestionId) -> StatusCode {
+        let request = Request::delete(format!("/clients/{}/questions/{}", client.0, id.0))
+            .body(Body::empty())
+            .unwrap();
+        router(Arc::clone(broker))
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn retracts_only_the_owners_question() {
+        let broker = Broker::new();
+        let (owner, other) = (ClientId(Uuid::new_v4()), ClientId(Uuid::new_v4()));
+        let mut events = subscribe(&broker, owner).await;
+        let _other_events = subscribe(&broker, other).await;
+        let q = question(owner, &[]);
+        post(&broker, serde_json::to_string(&q).unwrap()).await;
+
+        assert_eq!(delete(&broker, other, q.id).await, StatusCode::NOT_FOUND);
+        assert_eq!(broker.snapshot().len(), 1);
+        assert_eq!(
+            delete(&broker, owner, QuestionId(Uuid::new_v4())).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(delete(&broker, owner, q.id).await, StatusCode::NO_CONTENT);
+        assert!(broker.snapshot().is_empty());
+        assert_eq!(
+            next_event(&mut events).await,
+            ClientEvent::Withdrawn {
+                id: q.id,
+                reason: WithdrawReason::Retracted
+            }
+        );
+        assert_eq!(delete(&broker, owner, q.id).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn keeps_permission_requests_listed() {
+        let broker = Broker::new();
+        let client = ClientId(Uuid::new_v4());
+        let _events = subscribe(&broker, client).await;
+        let q = test_support::permission().client(client);
+        post(&broker, serde_json::to_string(&q).unwrap()).await;
+
+        assert_eq!(delete(&broker, client, q.id).await, StatusCode::NOT_FOUND);
+        assert_eq!(broker.snapshot(), vec![q]);
     }
 
     #[tokio::test]

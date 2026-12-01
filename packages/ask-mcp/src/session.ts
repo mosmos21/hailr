@@ -5,6 +5,7 @@ import {
   permissionVerdict,
 } from "./channel.ts";
 import type { ClientEvent } from "./events.ts";
+import type { WithdrawOutcome } from "./withdraw.ts";
 
 export type Notify = (notification: ChannelNotification) => Promise<void>;
 
@@ -12,6 +13,7 @@ export type Notify = (notification: ChannelNotification) => Promise<void>;
 export type SessionPort = {
   connect: () => Promise<void>;
   register: (question: Question) => Promise<void>;
+  withdraw: (id: string) => Promise<void>;
   close: () => void;
 };
 
@@ -21,6 +23,7 @@ export type Session = {
   readonly notify: Notify;
   readonly retryMs: number;
   readonly questions: Map<string, Question>;
+  readonly withdrawn: Map<string, Question>;
   retry: NodeJS.Timeout | undefined;
   warned: boolean;
   running: boolean;
@@ -34,6 +37,7 @@ export const createSession = (port: SessionPort, notify: Notify, retryMs = 1000)
     notify,
     retryMs,
     questions: new Map(),
+    withdrawn: new Map(),
     retry: undefined,
     warned: false,
     running: false,
@@ -59,17 +63,53 @@ export const ask = async (session: Session, question: Question): Promise<void> =
   }
 };
 
+/** 再接続で登録し直さないよう、broker に送る前に手元から消す。broker に届かなくても取り消しは手元で成立し、その時は unconfirmed を返す */
+export const withdraw = async (session: Session, id: string): Promise<WithdrawOutcome> => {
+  const question = session.questions.get(id);
+  if (!question) {
+    throw new Error(`this session holds no unanswered question with ID ${id}`);
+  }
+  if (question.body.kind === "permission") {
+    throw new Error(`${id} is a permission request and cannot be withdrawn`);
+  }
+  session.questions.delete(id);
+  // 人の回答が取り消しと行き違いで届いたとき、Claude に返せるよう質問を控える
+  session.withdrawn.set(id, question);
+  try {
+    await session.port.withdraw(id);
+    return "withdrawn";
+  } catch (e) {
+    console.error(`hailr: ${id} withdrawn here only; hailr may still list it: ${errorMessage(e)}`);
+    return "unconfirmed";
+  }
+};
+
 /** SSE で届いた出来事を、手元の質問に照らして Claude に返す */
 export const handleEvent = (session: Session, event: ClientEvent): void => {
   const question = session.questions.get(event.id);
   if (!question) {
-    console.error(`hailr: an event for a question this session does not hold: ${event.id}`);
+    const withdrawn = session.withdrawn.get(event.id);
+    if (!withdrawn) {
+      console.error(`hailr: an event for a question this session does not hold: ${event.id}`);
+      return;
+    }
+    session.withdrawn.delete(event.id);
+    // 取り消す前に人が答えていた場合は、その回答を Claude に返す
+    if (event.type === "answered") {
+      tell(session, withdrawn, event);
+    }
     return;
   }
   session.questions.delete(event.id);
+  tell(session, question, event);
+};
+
+const tell = (session: Session, question: Question, event: ClientEvent): void => {
   const sent = reply(session, question, event);
   sent?.catch((e: unknown) => console.error(`hailr: cannot tell Claude: ${String(e)}`));
 };
+
+const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** SSE が切れたとき */
 export const handleLost = (session: Session): void => {
@@ -115,6 +155,7 @@ const reply = (session: Session, question: Question, event: ClientEvent): Promis
         break;
       case "answered_in_pane":
       case "pane_closed":
+      case "retracted":
         break;
       default:
         event.reason satisfies never;
@@ -179,6 +220,11 @@ const askAgain = async (session: Session): Promise<boolean> => {
     }
     try {
       await session.port.register(question);
+      if (!session.questions.has(question.id)) {
+        await session.port.withdraw(question.id).catch((e: unknown) => {
+          console.error(`hailr: ${question.id} withdrawn here only; hailr may still list it: ${errorMessage(e)}`);
+        });
+      }
     } catch (e) {
       if (e instanceof Rejected) {
         console.error(`hailr: ${question.id} was refused: ${e.message}`);

@@ -8,6 +8,7 @@ test.each([
   "event-withdrawn.json",
   "event-withdrawn-deleted.json",
   "event-withdrawn-pane-closed.json",
+  "event-withdrawn-retracted.json",
 ])("reads the protocol fixture %s", (name) => {
   expect(clientEvent.safeParse(fixture(name)).success).toBe(true);
 });

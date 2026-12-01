@@ -10,6 +10,7 @@ import {
   handleEvent,
   handleLost,
   pending,
+  withdraw,
 } from "./session.ts";
 import { permission, question } from "./testing.ts";
 
@@ -30,6 +31,7 @@ const setup = () => {
   const notices: ChannelNotification[] = [];
   let connect = async () => {};
   let register = async (_: Question) => {};
+  let withdrawFromBroker = async (_: string) => {};
   const port = {
     connect: () => {
       calls.push("connect");
@@ -38,6 +40,10 @@ const setup = () => {
     register: (q: Question) => {
       calls.push(`register ${q.id}`);
       return register(q);
+    },
+    withdraw: (id: string) => {
+      calls.push(`withdraw ${id}`);
+      return withdrawFromBroker(id);
     },
     close: () => calls.push("close"),
   };
@@ -53,6 +59,9 @@ const setup = () => {
     notices,
     onRegister: (f: (q: Question) => Promise<void>) => {
       register = f;
+    },
+    onWithdraw: (f: (id: string) => Promise<void>) => {
+      withdrawFromBroker = f;
     },
     holdConnect: () => {
       let reject = (_: Error) => {};
@@ -117,6 +126,146 @@ test("tells Claude about answers and dismissals once", async () => {
     },
   ]);
   expect(pending(s.session)).toEqual([]);
+});
+
+test("drops a withdrawn question here before telling the broker", async () => {
+  const s = setup();
+  await ask(s.session, question({ id: "q1" }));
+  s.onWithdraw(async () => {
+    expect(pending(s.session)).toEqual([]);
+  });
+  await withdraw(s.session, "q1");
+  expect(s.calls).toEqual(["connect", "register q1", "withdraw q1"]);
+  expect(pending(s.session)).toEqual([]);
+});
+
+test("refuses to withdraw what it does not hold or a permission request", async () => {
+  const s = setup();
+  await ask(s.session, permission({ id: "p1", requestId: "abcde" }));
+  await expect(withdraw(s.session, "unknown")).rejects.toThrow("no unanswered question");
+  await expect(withdraw(s.session, "p1")).rejects.toThrow("permission request");
+  expect(pending(s.session).map((q) => q.id)).toEqual(["p1"]);
+  expect(s.calls).not.toContain("withdraw p1");
+  expect(s.calls).not.toContain("withdraw unknown");
+});
+
+test("withdraws here and reports unconfirmed when hailr cannot confirm it", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  const s = setup();
+  await ask(s.session, question({ id: "q1" }));
+  await ask(s.session, question({ id: "q2" }));
+  s.onWithdraw(async () => {
+    throw new BrokerUnavailable("ENOENT");
+  });
+  await expect(withdraw(s.session, "q1")).resolves.toBe("unconfirmed");
+  expect(log).toHaveBeenCalledWith(expect.stringContaining("ENOENT"));
+  expect(pending(s.session).map((q) => q.id)).toEqual(["q2"]);
+  s.onWithdraw(async () => {
+    throw new Error("hailr answered 500");
+  });
+  await expect(withdraw(s.session, "q2")).resolves.toBe("unconfirmed");
+  expect(log).toHaveBeenCalledWith(expect.stringContaining("500"));
+  expect(pending(s.session)).toEqual([]);
+});
+
+test("reports withdrawn when hailr confirms it", async () => {
+  const s = setup();
+  await ask(s.session, question({ id: "q1" }));
+  await expect(withdraw(s.session, "q1")).resolves.toBe("withdrawn");
+});
+
+test("does not register a withdrawn question again after reconnecting", async () => {
+  vi.useFakeTimers();
+  const s = setup();
+  await ask(s.session, question({ id: "q1" }));
+  await ask(s.session, question({ id: "q2" }));
+  await withdraw(s.session, "q1");
+  s.calls.length = 0;
+  handleLost(s.session);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.calls).toEqual(["connect", "register q2"]);
+});
+
+test("stays quiet about the retracted event of a question it withdrew", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  const s = setup();
+  await ask(s.session, question({ id: "q1" }));
+  await withdraw(s.session, "q1");
+  handleEvent(s.session, { type: "withdrawn", id: "q1", reason: "retracted" });
+  expect(log).not.toHaveBeenCalled();
+  expect(s.notices).toEqual([]);
+});
+
+test("tells Claude an answer that crossed with the withdrawal", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  const s = setup();
+  await ask(s.session, question({ id: "q1", title: "T1" }));
+  await withdraw(s.session, "q1");
+  handleEvent(s.session, { type: "answered", id: "q1", answer: "Yes" });
+  expect(s.notices).toEqual([
+    {
+      method: "notifications/claude/channel",
+      params: { content: 'The human answered "T1": Yes', meta: { question_id: "q1", event: "answered" } },
+    },
+  ]);
+  expect(log).not.toHaveBeenCalled();
+  handleEvent(s.session, { type: "answered", id: "q1", answer: "again" });
+  expect(s.notices).toHaveLength(1);
+  expect(logged(log, "does not hold")).toBe(1);
+});
+
+test("drops other events for a withdrawn question without telling Claude", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  const s = setup();
+  for (const id of ["a", "b", "c"]) {
+    await ask(s.session, question({ id }));
+    await withdraw(s.session, id);
+  }
+  handleEvent(s.session, { type: "withdrawn", id: "a", reason: "deleted" });
+  handleEvent(s.session, { type: "withdrawn", id: "b", reason: "answered_in_pane" });
+  handleEvent(s.session, { type: "withdrawn", id: "c", reason: "pane_closed" });
+  expect(s.notices).toEqual([]);
+  expect(log).not.toHaveBeenCalled();
+  handleEvent(s.session, { type: "answered", id: "a", answer: "late" });
+  expect(logged(log, "does not hold")).toBe(1);
+});
+
+test("withdraws again when the question was withdrawn while it was being asked again", async () => {
+  vi.useFakeTimers();
+  const s = setup();
+  await ask(s.session, question({ id: "q1" }));
+  s.calls.length = 0;
+  let release = () => {};
+  s.onRegister(() => new Promise<void>((resolve) => (release = resolve)));
+  handleLost(s.session);
+  await vi.advanceTimersByTimeAsync(1000);
+  await withdraw(s.session, "q1");
+  release();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(s.calls).toEqual(["connect", "register q1", "withdraw q1", "withdraw q1"]);
+});
+
+test("logs and moves on when the second withdrawal fails", async () => {
+  vi.useFakeTimers();
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  const s = setup();
+  await ask(s.session, question({ id: "q1" }));
+  let release = () => {};
+  s.onRegister(() => new Promise<void>((resolve) => (release = resolve)));
+  handleLost(s.session);
+  await vi.advanceTimersByTimeAsync(1000);
+  await withdraw(s.session, "q1");
+  s.onWithdraw(async () => {
+    throw new BrokerUnavailable("ENOENT");
+  });
+  release();
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(logged(log, "ENOENT")).toBe(1);
 });
 
 test("sends an answer that arrives before the broker replies once", async () => {
